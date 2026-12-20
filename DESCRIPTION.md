@@ -1,4 +1,4 @@
-## Vinted Country & City Filter (Client-side) v1.4.8
+## Vinted Country & City Filter (Client-side) v1.5.0
 
 ![Screenshot](https://greasyfork.org/rails/active_storage/blobs/redirect/eyJfcmFpbHMiOnsiZGF0YSI6MjAyMTI5LCJwdXIiOiJibG9iX2lkIn19--e0c7cd180b6a3a98fab91859d3e33e859e744675/Screenshot_2026-01-04_22-44-33-min%20(1).png?locale=nl)
 
@@ -6,7 +6,7 @@
 ### Description
 This userscript enhances the Vinted website by displaying the **seller's country and city directly on item listings** with country flags and allows you to **visually filter by multiple countries**.
 
-The script works entirely **client-side** and uses **Vinted's own public item API** to retrieve location information with **intelligent caching** that stores data forever to avoid repeated API calls.  
+The script works entirely **client-side** and reads the seller's location from their **Vinted profile page**, with **intelligent caching** that stores data per seller to avoid repeated requests.  
 It does **not** modify search results, does **not** interact with your account, and does **not** perform automated actions such as buying, messaging, or following users.
 
 Filtering is purely visual: excluded countries are faded and grayscaled, while matching items remain fully visible.  
@@ -20,10 +20,11 @@ When **filtering is disabled**, **no items are hidden or de-emphasized**, and th
 
 ### How it works
 - When item cards appear on a Vinted page, the script detects their item IDs.
-- For each item, it first **checks cached location data** in localStorage, then fetches from Vinted's API if needed.
-- **Location data is cached forever** to avoid repeated API calls and improve performance.
-- To respect Vinted's API limits, the script processes **approximately one item per second**.
-- Item information appears **gradually**, especially on pages with many listings.
+- For each item, it first **checks cached location data** in localStorage, then looks up the seller's profile page if needed.
+- Sellers are detected from the catalog page payload, so no per-item page request is needed there.
+- **Location data is cached per seller** to avoid repeated requests and improve performance.
+- A seller is looked up **once**; the result is applied to all of that seller's items immediately.
+- Up to **six** seller lookups run in parallel. When Vinted rate limits the script, a countdown is shown below **In Queue** and processing resumes automatically.
 - The seller's **country and city with flag** are shown as a small overlay on the item card.
 - A **sleek, draggable floating menu** allows you to **select multiple countries to include**.
 - Items are **updated immediately** when the filter is changed.
@@ -36,14 +37,10 @@ When **filtering is disabled**, **no items are hidden or de-emphasized**, and th
 ---
 
 ### Performance and rate limits
-- The default processing speed is **about one API request per second**.
-- This delay is intentionally conservative to **reduce the risk of rate limiting or captchas**.
-- Advanced users may **edit the script and lower the delay** to load item locations faster.
-- Increasing the request speed may result in:
-  - More frequent **429 (Too Many Requests)** responses  
-  - **403 (captcha) challenges**  
-  - Temporary API blocking by Vinted  
-- Any changes to the delay are done **at the user's own risk**.
+- Seller profiles are fetched in parallel (up to six at a time) and **only once per seller**.
+- If Vinted returns **429 (Too Many Requests)**, the script pauses, shows a countdown below **In Queue**, and retries automatically.
+- A **403** response opens the captcha popup; processing resumes when it is solved.
+- Opening pages with many different sellers may still take a little while.
 
 ---
 
@@ -74,6 +71,12 @@ When **filtering is disabled**, **no items are hidden or de-emphasized**, and th
 
 ---
 
+### New in v1.5.0
+- 🧭 **Seller profile locations** — country/city come from the seller's profile instead of the retired item-details API
+- ⚡ **One lookup per seller** — applied instantly to all of that seller's items, including newly scrolled items
+- ⏳ **Visible rate-limit countdown** — shown below **In Queue**, with automatic resume
+- ✅ **Correct seller detection** — never uses your own logged-in profile as the seller
+
 ### New in v1.4.8
 - 🔐 **Reliable login detection** — Recognizes Vinted's changing CSS-module avatar class, so logged-in users are not incorrectly asked to sign in.
 
@@ -97,8 +100,8 @@ When **filtering is disabled**, **no items are hidden or de-emphasized**, and th
 
 ### Important notes (please read)
 - **Language**: Set Vinted to **English** for the script to work correctly
-- This script **uses Vinted's own API** to fetch item details.
-- Because of API rate limits, item locations are **not loaded all at once**.
+- This script reads item locations from **seller profile pages**.
+- Because of rate limits, locations for many different sellers are **not loaded all at once**.
 - Scrolling very fast or opening pages with many items may temporarily increase the queue.
 - Filtering is **visual only** and does not change Vinted's internal search or ranking.
 - **Duplicate detection** is based on seller usernames when available.
@@ -129,7 +132,7 @@ When **filtering is disabled**, **no items are hidden or de-emphasized**, and th
 12. **Duplicate badges** (👤) show items from the same seller with color-coded gradients.
 13. **Drag the menu** to reposition it if needed, or **minimize** with the − button.
 14. **Press Alt+V** to quickly toggle menu visibility.
-15. If API is blocked, **solve the automatic captcha popup** and resume.
+15. If access is blocked, **solve the automatic captcha popup** and resume.
 16. **Clear cache** if you want to refresh all location data.
 17. **Export presets** to save your configurations as JSON files.
 18. **Import presets** to load saved configurations from other devices.

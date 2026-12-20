@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Vinted Country & City Filter (client-side)
 // @namespace    https://greasyfork.org/en/users/1550823-nigel1992
-// @version      1.4.9
-// @description  Adds a country and city indicator to Vinted items and allows client-side visual filtering by including/excluding selected countries. The script uses Vinted’s public item API to retrieve country and city information. It does not perform purchases, send messages, or modify anything on Vinted servers.
+// @version      1.5.0
+// @description  Adds a country and city indicator to Vinted items and allows client-side visual filtering by including/excluding selected countries. The script reads seller country and city from Vinted seller profile pages. It does not perform purchases, send messages, or modify anything on Vinted servers.
 // @author       Nigel1992
 // @license      MIT
 // @match        https://www.vinted.nl/*
@@ -98,8 +98,8 @@
     /*
     USER INFORMATION (Greasy Fork transparency):
 
-    - This script retrieves country and city information via Vinted’s own API:
-      /api/v2/items/{id}/details
+    - This script retrieves country and city information from the seller's
+      Vinted profile page (/member/{sellerId}).
     - Filtering is purely visual (opacity and grayscale) and does not affect
       Vinted search results or server-side filters.
     - The script may temporarily pause if Vinted returns a 403 (captcha)
@@ -117,7 +117,10 @@
     includedCountries = includedCountries.map(c => normalizeCountryName(c));
     let isFilterEnabled = sessionStorage.getItem('vinted_filter_enabled') !== 'false'; // Default: enabled
     let isProcessing = false;
+    let activeFetches = 0;
+    const MAX_CONCURRENT_FETCHES = 6;
     let isPausedForCaptcha = false;
+    let rateLimitUntil = 0;
     let captchaPopup = null;
     let captchaCheckInterval = null;
     let isWaitingForEnglish = false;
@@ -131,8 +134,34 @@
 
     const processedItems = new Map();
     const queue = [];
-    const CACHE_PREFIX = 'vinted_item_';
+    const CACHE_PREFIX = 'vinted_item_v7_profile_';
+    const SELLER_CACHE_PREFIX = 'vinted_seller_v1_profile_';
+    const sellerLocations = new Map();
+    const sellerFetchesInFlight = new Set();
+    let itemSellerMap = new Map();
+    let sellerMapStamp = '';
     const PRESETS_PREFIX = 'vinted_preset_';
+
+    // Remove stale cache entries from older versions (they may contain wrong locations).
+    // Reuse seller locations that came from profile pages.
+    try {
+        Object.keys(localStorage).forEach((key) => {
+            if (key.startsWith('vinted_item_') && !key.startsWith(CACHE_PREFIX)) {
+                localStorage.removeItem(key);
+            } else if (key.startsWith('vinted_seller_')) {
+                if (!key.startsWith(SELLER_CACHE_PREFIX)) {
+                    localStorage.removeItem(key);
+                } else {
+                    const data = JSON.parse(localStorage.getItem(key));
+                    if (data && data.source === 'profile' && data.sellerId && (data.displayCountry || data.country)) {
+                        sellerLocations.set(data.sellerId, data);
+                    }
+                }
+            }
+        });
+    } catch (e) {
+        // ignore
+    }
 
     const countryToFlag = {
         'netherlands': '🇳🇱',
@@ -162,32 +191,54 @@
         'luxembourg': '🇱🇺'
     };
 
-    // Normalize country names returned by the API to canonical keys used throughout the script
+    // Normalize country names (API/profile/page) to canonical keys used throughout the script
     function normalizeCountryName(name) {
         if (!name) return '';
-        const s = String(name).toLowerCase().trim();
+        const s = String(name).toLowerCase().trim().replace(/\s+/g, ' ');
 
-        if (s === 'uk' || s === 'gb' || s.includes('united kingdom') || s.includes('great britain')) return 'united kingdom';
-        if (s.includes('czech')) return 'czech republic';
-        if (s.includes('slovak')) return 'slovakia';
-        if (s.includes('luxembourg')) return 'luxembourg';
-        if (s.includes('ireland')) return 'ireland';
+        if (s === 'uk' || s === 'gb' || s.includes('united kingdom') || s.includes('great britain') || s.includes('royaume-uni') || s.includes('verenigd koninkrijk') || s.includes('vereinigtes königreich') || s.includes('regno unito') || s.includes('reino unido')) return 'united kingdom';
+        if (s.includes('czech') || s.includes('tchéqu') || s.includes('tsjechi') || s.includes('tschech') || s.includes('chequia')) return 'czech republic';
+        if (s.includes('slovak') || s.includes('slovaqu') || s.includes('slowak') || s.includes('eslovaqu')) return 'slovakia';
+        if (s.includes('luxembourg') || s.includes('luxemburg') || s.includes('lussemburgo')) return 'luxembourg';
+        if (s.includes('ireland') || s.includes('irlande') || s.includes('ierland') || s.includes('irlanda')) return 'ireland';
+        if (s.includes('nether') || s.includes('nieder') || s.includes('pays-bas') || s.includes('paesi bassi') || s.includes('holanda') || s.includes('nederland')) return 'netherlands';
+        if (s.includes('belg') || s.includes('belgi')) return 'belgium';
+        if (s.includes('france') || s.includes('frankrijk') || s.includes('frankreich') || s.includes('francia')) return 'france';
+        if (s.includes('german') || s.includes('deutsch') || s.includes('allemagne') || s.includes('duitsland') || s.includes('alemania') || s.includes('germania')) return 'germany';
+        if (s.includes('spain') || s.includes('espa') || s.includes('spanje') || s.includes('spanien') || s.includes('espagne') || s.includes('spagna')) return 'spain';
+        if (s.includes('italy') || s.includes('ital') || s.includes('italie') || s.includes('italien')) return 'italy';
+        if (s.includes('portug')) return 'portugal';
+        if (s.includes('poland') || s.includes('polen') || s.includes('pologne') || s.includes('polonia') || s.includes('polska')) return 'poland';
+        if (s.includes('sweden') || s.includes('schweden') || s.includes('suède') || s.includes('zweden') || s.includes('svezia') || s.includes('suecia')) return 'sweden';
+        if (s.includes('denmark') || s.includes('dänemark') || s.includes('danemark') || s.includes('denemarken') || s.includes('dinamarca') || s.includes('danimarca') || s.includes('danmark')) return 'denmark';
+        if (s.includes('finland') || s.includes('finnland') || s.includes('finlande') || s.includes('finlandia')) return 'finland';
+        if (s.includes('austria') || s.includes('österreich') || s.includes('autriche') || s.includes('oostenrijk') || s.includes('austrija')) return 'austria';
+        if (s.includes('romania') || s.includes('roumanie') || s.includes('roemeni') || s.includes('rumän')) return 'romania';
+        if (s.includes('greece') || s.includes('grèce') || s.includes('griekenland') || s.includes('grecia') || s.includes('griechen')) return 'greece';
+        if (s.includes('bulgar')) return 'bulgaria';
+        if (s.includes('sloven')) return 'slovenia';
+        if (s.includes('croat') || s.includes('kroat') || s.includes('hrvatsk')) return 'croatia';
+        if (s.includes('lithuan') || s.includes('litouwen') || s.includes('litauen') || s.includes('lituanie') || s.includes('lituania')) return 'lithuania';
+        if (s.includes('hungary') || s.includes('hongar') || s.includes('ungarn') || s.includes('ungaria') || s.includes('magyar')) return 'hungary';
 
         const keywords = ['netherlands','belgium','france','germany','spain','italy','portugal','poland','sweden','denmark','finland','austria','romania','greece','bulgaria','slovenia','croatia','lithuania','hungary'];
         for (const kw of keywords) {
             if (s.includes(kw)) return kw;
         }
-
-        // Fallback: collapse multiple spaces into single space
-        return s.replace(/\s+/g, ' ');
+        return s;
     }
 
     /* =========================
        Auto Captcha Solver
     ========================== */
 
-    function openCaptchaPopup() {
-        const apiUrl = `https://${location.hostname}/api/v2/items/1/details`;
+    function getCaptchaProbeUrl() {
+        // Use a normal page (not the removed /api/v2/items/.../details endpoint)
+        return `https://${location.hostname}/member/1`;
+    }
+
+    function openCaptchaPopup(targetUrl) {
+        const popupUrl = targetUrl || getCaptchaProbeUrl();
         
         // Close existing popup if any
         if (captchaPopup && !captchaPopup.closed) {
@@ -196,7 +247,7 @@
         
         // Open small popup window
         captchaPopup = window.open(
-            apiUrl,
+            popupUrl,
             'VintedCaptcha',
             'width=500,height=600,scrollbars=yes,resizable=yes'
         );
@@ -223,46 +274,26 @@
         
         captchaCheckInterval = setInterval(async () => {
             try {
-                // Try to fetch the API to see if captcha is solved
-                const response = await fetch(
-                    `https://${location.hostname}/api/v2/items/1/details`,
-                    { credentials: 'include' }
-                );
+                // Probe a normal page to see if captcha/challenge is cleared
+                const response = await fetch(getCaptchaProbeUrl(), {
+                    credentials: 'include',
+                    cache: 'no-store'
+                });
 
-                // If we get a 200 immediately, captcha is solved; close popup right away
-                if (response.ok && response.status === 200) {
-                    onCaptchaSolved();
-                    return;
-                }
-                
-                // If we no longer get 403, captcha is solved
-                if (response.status !== 403) {
+                if (response.status === 403 || response.status === 429) return;
+
+                if (response.ok) {
                     const text = await response.text();
-                    try {
-                        let data = JSON.parse(text);
-                        // Handle array response: [{"code":104,...}]
-                        if (Array.isArray(data)) {
-                            data = data[0] || {};
-                        }
-                        // Check if we get the "not found" response or valid data (means captcha is solved)
-                        if (data.code === 104 || data.message_code === 'not_found' || data.item) {
-                            console.log('[Vinted Filter] Captcha solved! Response:', data);
-                            onCaptchaSolved();
-                            return;
-                        }
-                    } catch (parseError) {
-                        // If response is not JSON but status is OK, captcha might be solved
-                        if (response.ok) {
-                            console.log('[Vinted Filter] Captcha appears solved (non-JSON response)');
-                            onCaptchaSolved();
-                            return;
-                        }
-                        // Also check if the HTML response contains "message_code" (captcha solved)
-                        if (text.includes('message_code')) {
-                            console.log('[Vinted Filter] Captcha solved! Found message_code in HTML response');
-                            onCaptchaSolved();
-                            return;
-                        }
+                    // If we get normal HTML (not a challenge page), consider captcha solved
+                    const looksLikeChallenge =
+                        text.includes('_fs-ch-') ||
+                        text.includes('Content-Security-Policy') && text.includes('sha256-') && text.length < 10000 ||
+                        /captcha|challenge/i.test(text) && text.length < 10000;
+
+                    if (!looksLikeChallenge) {
+                        console.log('[Vinted Filter] Captcha appears solved (page fetch succeeded)');
+                        onCaptchaSolved();
+                        return;
                     }
                 }
             } catch (e) {
@@ -479,6 +510,17 @@
                                 text-align: center;
                             ">0</span>
                         </div>
+                        <div id="vinted-rate-limit-status" style="
+                            display: none;
+                            margin-top: 8px;
+                            padding: 6px 8px;
+                            background: ${darkMode ? '#4e342e' : '#fff3e0'};
+                            color: ${darkMode ? '#ffcc80' : '#e65100'};
+                            border-radius: 6px;
+                            font-size: 11px;
+                            font-weight: 600;
+                            text-align: center;
+                        "></div>
                     </div>
 
                     <div id="vinted-progress-bar-container" style="
@@ -1226,8 +1268,10 @@
         if (!isFilterEnabled || isPausedForCaptcha || isWaitingForEnglish || !englishCheckComplete || isPaused) return;
 
         const items = document.querySelectorAll(
-            '[data-testid^="product-item"], [data-testid*="item"], a[href*="/items/"], [class*="ItemBox"], [class*="item-box"], [class*="feed-grid"] a[href*="/items/"], [class*="ProductCard"], [class*="product-card"]'
+            '[role="presentation"]:has(a[href*="/items/"]), [data-testid^="product-item"], [data-testid*="item"], a[href*="/items/"], [class*="ItemBox"], [class*="item-box"], [class*="feed-grid"] a[href*="/items/"], [class*="ProductCard"], [class*="product-card"]'
         );
+
+        refreshItemSellerMap(items);
 
         items.forEach(el => {
             const link = el.closest('a[href*="/items/"]') || el.querySelector('a[href*="/items/"]');
@@ -1268,34 +1312,20 @@
                 element: el,
                 overlay: overlay,
                 country: '',
-                seller: ''
+                seller: '',
+                sellerId: itemSellerMap.get(itemId) || ''
             };
 
             processedItems.set(itemId, itemData);
-            // Load cached items instantly without queueing
+            // Load cached items instantly without queueing.
             const cachedData = getCachedItem(itemId);
+            const sellerData = itemData.sellerId ? getSellerLocation(itemData.sellerId) : null;
             if (cachedData) {
-const countryKey = cachedData.country; // normalized
-            const displayCountry = cachedData.displayCountry || countryKey;
-            const city = cachedData.city;
-            const flag = countryToFlag[countryKey] || '🏳️';
-
-            itemData.country = countryKey;
-            itemData.seller = cachedData.username || '';
-            itemData.overlay.textContent = city
-                ? `${flag} ${displayCountry}, ${city}`
-                : `${flag} ${displayCountry}`;
-
-                // Enhanced overlay styling after loading
-                itemData.overlay.style.background = 'linear-gradient(135deg, rgba(76,175,80,0.95) 0%, rgba(56,142,60,0.95) 100%)';
-                itemData.overlay.style.color = 'white';
-                itemData.overlay.style.borderColor = '#4caf50';
-                itemData.overlay.style.fontSize = '10px';
-                itemData.overlay.style.padding = '5px 9px';
-
-                updateSellerFlagBadge(itemData);
-                applyFilter();
-                updateQueueStatus();
+                if (!itemData.sellerId && cachedData.sellerId) itemData.sellerId = cachedData.sellerId;
+                applyCachedLocation(itemData, cachedData);
+            } else if (sellerData) {
+                // Same seller was already resolved: apply instantly to this newly scanned item.
+                applyCachedLocation(itemData, sellerData);
             } else {
                 queue.push(itemData);
             }
@@ -1311,28 +1341,66 @@ const countryKey = cachedData.country; // normalized
     function getCachedItem(itemId) {
         try {
             const cached = localStorage.getItem(CACHE_PREFIX + itemId);
-            return cached ? JSON.parse(cached) : null;
+            if (!cached) return null;
+            const data = JSON.parse(cached);
+            // Strict: only accept entries created by the seller-profile method.
+            if (data && data.source === 'profile' && data.sellerId && (data.displayCountry || data.country)) {
+                return data;
+            }
         } catch (e) {
             console.warn('Error reading from cache:', e);
-            return null;
         }
+        return null;
     }
 
-    function setCachedItem(itemId, displayCountry, city, username = '') {
+    function setCachedItem(itemId, displayCountry, city, username = '', sellerId = '') {
         try {
             const normalized = normalizeCountryName(displayCountry);
-            const data = { country: normalized, displayCountry: displayCountry, city, username, timestamp: Date.now() };
+            const data = {
+                country: normalized,
+                displayCountry,
+                city,
+                username,
+                sellerId,
+                source: 'profile',
+                timestamp: Date.now()
+            };
             localStorage.setItem(CACHE_PREFIX + itemId, JSON.stringify(data));
         } catch (e) {
             console.warn('Error writing to cache:', e);
         }
     }
 
+    function getSellerLocation(sellerId) {
+        if (!sellerId) return null;
+        return sellerLocations.get(sellerId) || null;
+    }
+
+    function setSellerLocation(sellerId, displayCountry, city, username = '') {
+        const data = {
+            sellerId,
+            country: normalizeCountryName(displayCountry),
+            displayCountry,
+            city,
+            username,
+            source: 'profile',
+            timestamp: Date.now()
+        };
+        sellerLocations.set(sellerId, data);
+        try {
+            localStorage.setItem(SELLER_CACHE_PREFIX + sellerId, JSON.stringify(data));
+        } catch (e) {
+            console.warn('Error writing seller location to cache:', e);
+        }
+        return data;
+    }
+
     function clearItemCache() {
+        sellerLocations.clear();
         try {
             const keys = Object.keys(localStorage);
             keys.forEach(key => {
-                if (key.startsWith(CACHE_PREFIX)) {
+                if (key.startsWith(CACHE_PREFIX) || key.startsWith(SELLER_CACHE_PREFIX)) {
                     localStorage.removeItem(key);
                 }
             });
@@ -1345,103 +1413,325 @@ const countryKey = cachedData.country; // normalized
        API processing
     ========================== */
 
-    async function processQueue() {
-        // Don't process if filter is disabled or paused
-        if (!isFilterEnabled || isProcessing || isPausedForCaptcha || queue.length === 0 || isWaitingForEnglish || !englishCheckComplete || isPaused) return;
+    // Extract the seller profile ID from an item page without grabbing the logged-in viewer's own ID.
+    function extractSellerId(itemHtml, itemId) {
+        // Vinted's Next.js payload escapes quotes as \" inside script text.
+        const html = String(itemHtml).replace(/\\"/g, '"').replace(/\\u0026/g, '&');
+        const id = String(itemId);
 
-        isProcessing = true;
-        const item = queue.shift();
+        // Prefer fields explicitly tied to this item id.
+        const boundPatterns = [
+            new RegExp('"itemId":' + id + ',\\s*"sellerId":(\\d+)'),
+            new RegExp('"item_id":"' + id + '",\\s*"seller_id":"?(\\d+)"?'),
+            new RegExp('"item_id":' + id + ',\\s*"seller_id":(\\d+)'),
+            new RegExp('"id":"' + id + '"[^}]{0,500}"seller_id":"(\\d+)"')
+        ];
+        for (const re of boundPatterns) {
+            const m = html.match(re);
+            if (m) return m[1];
+        }
 
-        // Check cache first
-        const cachedData = getCachedItem(item.id);
-        if (cachedData) {
-            // Use cached data
-            const country = cachedData.country;
-            const city = cachedData.city;
-            const flag = countryToFlag[country] || '🏳️';
+        // Your own user id appears many times; collect it so we never treat it as the seller.
+        const viewerIds = new Set();
+        const viewerPatterns = [/'?"userId"?:\s*"?(\d+)"?/g, /targetingKey":"?(\d+)"?/g];
+        viewerPatterns.forEach((re) => {
+            let m;
+            while ((m = re.exec(html)) !== null) viewerIds.add(m[1]);
+        });
 
-            item.country = country;
-            item.seller = cachedData.username || '';
-            item.overlay.textContent = city
-                ? `${flag} ${country.charAt(0).toUpperCase() + country.slice(1)}, ${city}`
-                : `${flag} ${country.charAt(0).toUpperCase() + country.slice(1)}`;
+        // Seller ids in component data.
+        const generalRe = /"(?:sellerId|seller_id)":\s*"?(\d+)"?/g;
+        let m;
+        while ((m = generalRe.exec(html)) !== null) {
+            if (!viewerIds.has(m[1])) return m[1];
+        }
 
-            // Enhanced overlay styling after loading
-            item.overlay.style.background = 'linear-gradient(135deg, rgba(76,175,80,0.95) 0%, rgba(56,142,60,0.95) 100%)';
-            item.overlay.style.color = 'white';
-            item.overlay.style.borderColor = '#4caf50';
-            item.overlay.style.fontSize = '10px';
-            item.overlay.style.padding = '5px 9px';
+        // Last resort: member links, excluding the logged-in viewer.
+        const memberRe = /\/member\/(\d+)/g;
+        let member;
+        let lastMember = null;
+        while ((member = memberRe.exec(html)) !== null) {
+            if (!viewerIds.has(member[1])) lastMember = member[1];
+        }
+        return lastMember;
+    }
 
-            updateSellerFlagBadge(item);
+    // Apply cached location to an item immediately (no network request needed).
+    function applyCachedLocation(item, cachedData, skipFinalize = false) {
+        const countryKey = normalizeCountryName(cachedData.country || cachedData.displayCountry || '');
+        const displayCountry = cachedData.displayCountry || cachedData.country || 'Unknown';
+        const city = cachedData.city || '';
+        const flag = countryToFlag[countryKey] || '🏳️';
+
+        item.country = countryKey;
+        item.seller = cachedData.username || '';
+        item.overlay.textContent = city
+            ? `${flag} ${displayCountry}, ${city}`
+            : `${flag} ${displayCountry}`;
+
+        item.overlay.style.background = 'linear-gradient(135deg, rgba(76,175,80,0.95) 0%, rgba(56,142,60,0.95) 100%)';
+        item.overlay.style.color = 'white';
+        item.overlay.style.borderColor = '#4caf50';
+        item.overlay.style.fontSize = '10px';
+        item.overlay.style.padding = '5px 9px';
+
+        updateSellerFlagBadge(item);
+        if (!skipFinalize) {
             applyFilter();
             updateQueueStatus();
-            setTimeout(() => (isProcessing = false), 100);
+        }
+    }
+
+    // Apply one seller's location to ALL of that seller's items at once.
+    function applySellerLocationToItems(sellerId, data) {
+        let applied = 0;
+        processedItems.forEach(item => {
+            if (item.sellerId === sellerId && !item.country) {
+                item.sellerId = sellerId;
+                setCachedItem(item.id, data.displayCountry || data.country, data.city, data.username, sellerId);
+                applyCachedLocation(item, data, true);
+                applied++;
+            }
+        });
+
+        for (let i = queue.length - 1; i >= 0; i--) {
+            if (queue[i].sellerId === sellerId) queue.splice(i, 1);
+        }
+
+        if (applied > 0) {
+            const where = data.city ? `${data.displayCountry}, ${data.city}` : data.displayCountry;
+            console.log(`[Vinted Filter] Applied ${where} to all ${applied} item(s) from seller ${sellerId}`);
+        }
+        applyFilter();
+        updateQueueStatus();
+    }
+
+    // Put all unresolved items from a seller back in the queue after a failed fetch.
+    function requeueSellerItems(sellerId, front = false) {
+        processedItems.forEach(item => {
+            if (item.sellerId === sellerId && !item.country && !queue.includes(item)) {
+                if (front) queue.unshift(item);
+                else queue.push(item);
+            }
+        });
+        updateQueueStatus();
+    }
+
+    // Map item ids to seller ids directly from the catalog page's embedded payload.
+    function buildItemSellerMap() {
+        const html = ((document.documentElement && document.documentElement.innerHTML) || '')
+            .replace(/\\"/g, '"')
+            .replace(/\\u0026/g, '&');
+        const starts = [];
+        const itemRe = /"productItem":\{"id":(\d+)/g;
+        let m;
+        while ((m = itemRe.exec(html)) !== null) {
+            starts.push({ pos: m.index, id: m[1] });
+        }
+        const userRe = /"user":\{"id":(\d+)/;
+        const map = new Map();
+        starts.forEach((entry, i) => {
+            const end = i + 1 < starts.length ? starts[i + 1].pos : Math.min(html.length, entry.pos + 10000);
+            const u = html.slice(entry.pos, end).match(userRe);
+            if (u) map.set(entry.id, u[1]);
+        });
+        return map;
+    }
+
+    // Rebuild the map only when the visible item list changes (infinite scroll / navigation).
+    function refreshItemSellerMap(items) {
+        const ids = [];
+        items.forEach((el, i) => {
+            if (i < 3 || i >= items.length - 3) {
+                const link = el.closest('a[href*="/items/"]') || el.querySelector('a[href*="/items/"]');
+                const match = link && link.href.match(/\/items\/(\d+)/);
+                if (match) ids.push(match[1]);
+            }
+        });
+        const stamp = items.length + ':' + ids.join(',');
+        if (stamp !== sellerMapStamp) {
+            sellerMapStamp = stamp;
+            itemSellerMap = buildItemSellerMap();
+        }
+    }
+
+    const fetchPage = async (url) => {
+        const response = await fetch(url, { credentials: 'include' });
+        if (response.status === 403 || response.status === 429) {
+            return { blocked: true, status: response.status, response };
+        }
+        if (!response.ok) return { ok: false, status: response.status, response };
+        const text = await response.text();
+        return { ok: true, status: response.status, text, response };
+    };
+
+    const parseLocationText = (text) => {
+        if (!text) return { city: '', countryRaw: 'Unknown' };
+        const cleaned = String(text).replace(/\s+/g, ' ').trim();
+        const parts = cleaned.split(',').map(p => p.trim()).filter(Boolean);
+        if (parts.length === 0) return { city: '', countryRaw: 'Unknown' };
+        if (parts.length === 1) return { city: '', countryRaw: parts[0] };
+        return {
+            city: parts.slice(0, -1).join(', '),
+            countryRaw: parts[parts.length - 1]
+        };
+    };
+
+    // Parse the seller location from a seller profile page.
+    function parseSellerLocation(profileHtml, sellerId, profileUrl) {
+        const doc = new DOMParser().parseFromString(profileHtml, 'text/html');
+        const locationEl = doc.querySelector('[data-testid="profile-location-info--content"]');
+        let locationText = (locationEl && locationEl.textContent || '').trim();
+
+        if (!locationText) {
+            const m = profileHtml.match(/data-testid="profile-location-info--content"[^>]*>([^<]+)</i);
+            if (m) {
+                const ta = document.createElement('textarea');
+                ta.innerHTML = m[1];
+                locationText = ta.value.replace(/\s+/g, ' ').trim();
+            }
+        }
+
+        let displayCountry = 'Unknown';
+        let city = '';
+        if (locationText) {
+            const parsed = parseLocationText(locationText);
+            displayCountry = parsed.countryRaw;
+            city = parsed.city;
+        } else {
+            console.warn('[Vinted Filter] Could not find seller location on profile page:', profileUrl);
+        }
+
+        const usernameMatch = profileHtml.match(/\"login\"\s*:\s*\"([^\"]+)\"/) || profileHtml.match(/\\"login\\"\s*:\s*\\"([^\\"]+)\\"/);
+        const username = usernameMatch ? usernameMatch[1] : '';
+
+        console.log('[Vinted Filter] Seller', sellerId, '->', displayCountry + (city ? ', ' + city : ''));
+        return {
+            sellerId,
+            displayCountry,
+            country: normalizeCountryName(displayCountry),
+            city,
+            username,
+            source: 'profile',
+            timestamp: Date.now()
+        };
+    }
+
+    // Resolve a seller's location ONCE, then apply it to all of that seller's items.
+    async function fetchSellerLocation(sellerId) {
+        if (!sellerId) return null;
+
+        const cached = getSellerLocation(sellerId);
+        if (cached) {
+            applySellerLocationToItems(sellerId, cached);
+            return cached;
+        }
+
+        // Another item from this seller is already fetching the same profile.
+        if (sellerFetchesInFlight.has(sellerId)) return null;
+        sellerFetchesInFlight.add(sellerId);
+
+        try {
+            const profileUrl = `https://${location.hostname}/member/${sellerId}`;
+            const profilePage = await fetchPage(profileUrl);
+
+            if (profilePage.blocked) {
+                const is403 = profilePage.status === 403;
+                isPausedForCaptcha = is403;
+                const warningEl = document.getElementById('vinted-captcha-warning');
+                if (warningEl) warningEl.style.display = is403 ? 'block' : 'none';
+                if (is403) {
+                    console.log('[Vinted Filter] Access blocked (403) while fetching seller profile. Opening captcha popup...');
+                    openCaptchaPopup(profileUrl);
+                    requeueSellerItems(sellerId, true);
+                } else {
+                    markRateLimited(10000);
+                    setTimeout(() => requeueSellerItems(sellerId), 10000);
+                }
+                return null;
+            }
+
+            if (!profilePage.ok) {
+                console.warn('[Vinted Filter] Failed to fetch seller profile:', sellerId, profilePage.status);
+                setTimeout(() => requeueSellerItems(sellerId), 3000);
+                return null;
+            }
+
+            const data = parseSellerLocation(profilePage.text, sellerId, profileUrl);
+            setSellerLocation(sellerId, data.displayCountry, data.city, data.username);
+            applySellerLocationToItems(sellerId, data);
+            return data;
+        } finally {
+            sellerFetchesInFlight.delete(sellerId);
+        }
+    }
+
+    // Fetch and apply seller location for one item.
+    async function processItem(item) {
+        const cachedData = getCachedItem(item.id);
+        if (cachedData) {
+            if (!item.sellerId && cachedData.sellerId) item.sellerId = cachedData.sellerId;
+            applyCachedLocation(item, cachedData);
             return;
         }
 
         try {
-            const response = await fetch(
-                `https://${location.hostname}/api/v2/items/${item.id}/details`
-            );
+            let sellerId = item.sellerId;
 
-            if (response.status === 403) {
-                isPausedForCaptcha = true;
-                queue.unshift(item);
-                const warningEl = document.getElementById('vinted-captcha-warning');
-                if (warningEl) {
-                    warningEl.style.display = 'block';
+            if (!sellerId) {
+                // Fallback: only when the catalog payload did not include the seller id.
+                const itemPage = await fetchPage(`https://${location.hostname}/items/${item.id}`);
+
+                if (itemPage.blocked) {
+                    const is403 = itemPage.status === 403;
+                    isPausedForCaptcha = is403;
+                    const warningEl = document.getElementById('vinted-captcha-warning');
+                    if (warningEl) warningEl.style.display = is403 ? 'block' : 'none';
+                    if (is403) {
+                        queue.unshift(item);
+                        console.log('[Vinted Filter] Access blocked (403) while fetching item page. Opening captcha popup...');
+                        openCaptchaPopup(`https://${location.hostname}/items/${item.id}`);
+                    } else {
+                        markRateLimited(10000);
+                        setTimeout(() => queue.push(item), 10000);
+                    }
+                    return;
                 }
-                
-                // Automatically open captcha popup
-                console.log('[Vinted Filter] Captcha detected (403). Opening popup automatically...');
-                openCaptchaPopup();
-                
-                isProcessing = false;
-                return;
+                if (!itemPage.ok) {
+                    console.warn('[Vinted Filter] Failed to fetch item page:', item.id, itemPage.status);
+                    return;
+                }
+
+                sellerId = extractSellerId(itemPage.text, item.id);
+                if (!sellerId) {
+                    console.warn('[Vinted Filter] Could not find seller profile ID for item:', item.id);
+                    return;
+                }
+                console.log('[Vinted Filter] Item', item.id, '-> seller profile ID', sellerId);
             }
 
-            if (response.status === 429) {
-                queue.unshift(item);
-                setTimeout(() => (isProcessing = false), 10000);
-                return;
-            }
-
-            if (response.ok) {
-                const data = await response.json();
-                const rawCountry = data?.item?.user?.country_title_local || 'Unknown';
-                const city = data?.item?.user?.city || '';
-                const username = data?.item?.user?.login || data?.item?.user?.username || '';
-                const countryKey = normalizeCountryName(rawCountry);
-                const flag = countryToFlag[countryKey] || '🏳️';
-
-                item.country = countryKey; // normalized key used for filtering
-                item.seller = username;
-                item.overlay.textContent = city
-                    ? `${flag} ${rawCountry}, ${city}`
-                    : `${flag} ${rawCountry}`;
-
-                // Cache the data (store both normalized key and display country)
-                setCachedItem(item.id, rawCountry, city, username);
-
-                // Enhanced overlay styling after loading
-                item.overlay.style.background = 'linear-gradient(135deg, rgba(76,175,80,0.95) 0%, rgba(56,142,60,0.95) 100%)';
-                item.overlay.style.color = 'white';
-                item.overlay.style.borderColor = '#4caf50';
-                item.overlay.style.fontSize = '10px';
-                item.overlay.style.padding = '5px 9px';
-
-                updateSellerFlagBadge(item);
-                applyFilter();
-                updateQueueStatus();
-            }
+            item.sellerId = sellerId;
+            await fetchSellerLocation(sellerId);
         } catch (e) {
             console.error('Error fetching item:', item.id, e);
+            queue.unshift(item);
         }
-
-        setTimeout(() => (isProcessing = false), 1000);
     }
 
+    // Scheduler: launch up to MAX_CONCURRENT_FETCHES items at once.
+    async function processQueue() {
+        if (!isFilterEnabled || isPausedForCaptcha || isWaitingForEnglish || !englishCheckComplete || isPaused) return;
+        if (rateLimitUntil > Date.now()) return;
+
+        while (activeFetches < MAX_CONCURRENT_FETCHES && queue.length > 0) {
+            const item = queue.shift();
+            activeFetches++;
+            processItem(item).finally(() => {
+                activeFetches--;
+                updateQueueStatus();
+            });
+        }
+    }
     /* =========================
        Filtering & status
     ========================== */
@@ -1522,6 +1812,32 @@ const countryKey = cachedData.country; // normalized
         if (progressContainer) progressContainer.style.display = 'none';
     }
 
+    function updateRateLimitStatus(refreshQueue = false) {
+        const el = document.getElementById('vinted-rate-limit-status');
+        const remaining = Math.ceil((rateLimitUntil - Date.now()) / 1000);
+        if (remaining > 0) {
+            if (el) {
+                el.style.display = 'block';
+                el.textContent = `⚠️ Rate limited by Vinted — retrying in ${remaining}s...`;
+            }
+            return true;
+        }
+        const wasActive = rateLimitUntil > 0;
+        rateLimitUntil = 0;
+        if (el) {
+            el.style.display = 'none';
+            el.textContent = '';
+        }
+        if (wasActive && refreshQueue) updateQueueStatus();
+        return false;
+    }
+
+    function markRateLimited(delayMs = 10000) {
+        rateLimitUntil = Date.now() + delayMs;
+        updateRateLimitStatus();
+        updateQueueStatus();
+    }
+
     function updateQueueStatus() {
         const queueNumberEl = document.getElementById('vinted-queue-number');
         if (queueNumberEl) {
@@ -1534,13 +1850,19 @@ const countryKey = cachedData.country; // normalized
             }
         }
 
+        // Show the rate-limit countdown below the queue count.
+        const isRateLimited = updateRateLimitStatus();
+
         // Update status message
         if (isPaused) {
             updateStatusMessage('⏸ Paused');
             updateProgressBar();
             return;
         }
-        if (queue.length > 0) {
+        if (isRateLimited) {
+            const seconds = Math.ceil((rateLimitUntil - Date.now()) / 1000);
+            updateStatusMessage(`⏳ Rate limited — retrying in ${seconds}s (${queue.length} item${queue.length !== 1 ? 's' : ''} in queue)`);
+        } else if (queue.length > 0) {
             updateStatusMessage(`Processing ${queue.length} item${queue.length !== 1 ? 's' : ''}...`);
         } else if (processedItems.size > 0) {
             const processedCount = Array.from(processedItems.values()).filter(item => item.country).length;
@@ -1770,6 +2092,7 @@ const countryKey = cachedData.country; // normalized
     setInterval(createMenu, 1000);
     setInterval(scanItems, 2000);
     setInterval(processQueue, 200);
+    setInterval(() => updateRateLimitStatus(true), 1000);
     setInterval(checkLanguage, 2000); // Check language every 2 seconds
 
 })();

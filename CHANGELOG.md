@@ -1,3 +1,21 @@
+## [1.5.0] - 2026-12-20
+
+### Added
+- Seller locations are now resolved **once per seller** and applied to every item from that seller at once, including items that appear later while scrolling.
+- Rate limiting is now visible in the menu: a countdown appears directly below **In Queue**, the status line reports the retry time, and all fetching pauses during the cooldown.
+- Parallel profile lookups (up to 6 at a time) with per-seller de-duplication replace the old one-item-per-second API flow.
+
+### Changed
+- Location source changed from the retired `/api/v2/items/{id}/details` endpoint to the seller profile page (`/member/{sellerId}`), reading `profile-location-info--content`.
+- Seller IDs are taken from the catalog page payload; the logged-in viewer's own profile is never used as the seller.
+- Catalog scanning now also includes `role="presentation"` item wrappers.
+- Country normalization expanded for localized names (e.g. `Frankrijk`, `Frankreich`, `España`, `Nederland`).
+- Caches versioned and hardened: only profile-sourced entries are accepted and stale entries from older versions are removed.
+
+### Fixed
+- Items showing the logged-in user's location (`Amsterdam, Netherlands`) instead of the actual seller's location.
+- 403 responses from the retired details endpoint being mistaken for a captcha; captcha detection now uses normal pages.
+
 ## [1.4.8] - 2026-08-19
 
 ### Fixed

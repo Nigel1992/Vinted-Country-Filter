@@ -1,5 +1,14 @@
 # 🎉 New Features Added (v1.3.0+)
 
+## New in v1.5.0
+
+- **Seller profile locations** — Country/city now come from the seller's profile page instead of the retired item-details API.
+- **One lookup per seller** — A seller's location is fetched once and applied instantly to all of that seller's items, including newly scrolled items.
+- **Faster catalog scanning** — Up to six profile lookups run in parallel, with no duplicate requests for the same seller.
+- **Visible rate-limit cooldown** — A countdown below **In Queue** shows when Vinted is rate limiting the script; fetching automatically resumes afterwards.
+- **Correct seller detection** — The logged-in user's own profile is never mistaken for the seller.
+- **Localized country names** — Countries such as `Frankrijk` and `Frankreich` are normalized correctly.
+
 ## New in v1.4.8
 
 - **Reliable login detection** — The script now detects the stable `header-avatar` portion of Vinted's CSS-module avatar class, preventing false login warnings when its generated class hash changes.
