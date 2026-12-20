@@ -862,7 +862,7 @@
                     padding-top: 8px;
                     border-top: 1px solid ${darkMode ? '#444' : '#eee'};
                 ">
-                    v1.4.7 • Jan 29, 2026
+                    v1.5.0 • Dec 20, 2026
                 </div>
             </div>
         `;
